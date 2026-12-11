@@ -24,6 +24,13 @@ import { initEsModuleLexer, parseWithEsModuleLexer } from '../es-module-lexer'
 import { transformWithOxc } from '../plugins/oxc'
 import { fileToModuleUrl } from '../server/moduleUrl'
 import {
+  getSessionIsolation,
+  isCachedOutputIntact,
+  isPathInsideDirectory,
+  matchCacheOwnership,
+  type CacheOwnershipRecord,
+} from '../server/sessionIsolation'
+import {
   arraify,
   asyncFlatten,
   createDebugger,
@@ -265,6 +272,13 @@ export interface DepOptimizationMetadata {
    * OptimizedDepInfo list
    */
   depInfoList: OptimizedDepInfo[]
+  /**
+   * Physical-root ownership binding for this cache. Used to reject a cache
+   * that was produced for another project root after a symlink switch, a
+   * shared `cacheDir` or a restart against a replaced link. Absent for caches
+   * written by older Vite versions; those fall back to the hash checks.
+   */
+  rootBinding?: CacheOwnershipRecord
 }
 
 /**
@@ -354,6 +368,9 @@ export function initDepsOptimizerMetadata(
     chunks: {},
     discovered: {},
     depInfoList: [],
+    rootBinding: getSessionIsolation(
+      environment.getTopLevelConfig(),
+    ).createCacheOwnership(),
   }
 }
 
@@ -401,18 +418,31 @@ export async function loadCachedDepOptimizationMetadata(
 
   if (!force) {
     let cachedMetadata: DepOptimizationMetadata | undefined
+    let metadataReadError: unknown
     try {
       const cachedMetadataPath = path.join(depsCacheDir, METADATA_FILENAME)
       cachedMetadata = parseDepsOptimizerMetadata(
         await fsp.readFile(cachedMetadataPath, 'utf-8'),
         depsCacheDir,
       )
-    } catch {}
+    } catch (e) {
+      metadataReadError = e
+    }
+
     // hash is consistent, no need to re-bundle
     if (cachedMetadata) {
+      const session = getSessionIsolation(environment.getTopLevelConfig())
+      let rejectionReason:
+        | 'lockfile'
+        | 'config'
+        | 'root-binding'
+        | 'corrupt'
+        | undefined
+
       if (
         cachedMetadata.lockfileHash !== getLockfileHash(environment.config.root)
       ) {
+        rejectionReason = 'lockfile'
         environment.logger.info(
           'Re-optimizing dependencies because lockfile has changed',
           {
@@ -420,6 +450,7 @@ export async function loadCachedDepOptimizationMetadata(
           },
         )
       } else if (cachedMetadata.configHash !== getConfigHash(environment)) {
+        rejectionReason = 'config'
         environment.logger.info(
           'Re-optimizing dependencies because vite config has changed',
           {
@@ -427,6 +458,40 @@ export async function loadCachedDepOptimizationMetadata(
           },
         )
       } else {
+        // The hashes only cover the lexical root/config. Verify the cache is
+        // bound to the same physical root before reusing it. A mismatch means
+        // the root/cache symlink was switched, the cache is shared with another
+        // project, or it was produced by a different session on another root.
+        const ownership = matchCacheOwnership(
+          cachedMetadata.rootBinding,
+          session.binding,
+        )
+        if (ownership === false) {
+          rejectionReason = 'root-binding'
+          environment.logger.info(
+            'Re-optimizing dependencies because the cache belongs to a ' +
+              'different project root (symlink target switched or cache ' +
+              'directory shared)',
+            {
+              timestamp: true,
+            },
+          )
+        } else if (!isCachedMetadataIntact(depsCacheDir, cachedMetadata)) {
+          // Corrupt/truncated metadata files or cache entries that escape the
+          // cache directory via traversal or a swapped symlink. Never serve
+          // another tree's content from a damaged cache.
+          rejectionReason = 'corrupt'
+          environment.logger.warn(
+            'The optimized dependency cache is corrupted or incomplete; ' +
+              're-optimizing dependencies.',
+            {
+              timestamp: true,
+            },
+          )
+        }
+      }
+
+      if (!rejectionReason) {
         log?.(
           `(${environment.name}) Hash is consistent. Skipping. Use --force to override.`,
         )
@@ -434,6 +499,25 @@ export async function loadCachedDepOptimizationMetadata(
         // need to resolve the processing promise so requests can move on
         return cachedMetadata
       }
+      // Fall through to remove the incompatible cache and rebuild it.
+    } else if (
+      metadataReadError &&
+      (metadataReadError as NodeJS.ErrnoException).code !== 'ENOENT'
+    ) {
+      // A missing metadata file is the normal cold-start case. Any other
+      // read/parse failure (bad JSON, path traversal in metadata) is a bad
+      // cache and triggers a clean rebuild below.
+      environment.logger.warn(
+        `Failed to read optimized dependency metadata at ${path.join(
+          depsCacheDir,
+          METADATA_FILENAME,
+        )}; re-optimizing dependencies.\n${
+          (metadataReadError as Error)?.stack ?? metadataReadError
+        }`,
+        {
+          timestamp: true,
+        },
+      )
     }
   } else {
     environment.logger.info('Forced re-optimization of dependencies', {
@@ -1005,15 +1089,22 @@ function parseDepsOptimizerMetadata(
   jsonMetadata: string,
   depsCacheDir: string,
 ): DepOptimizationMetadata | undefined {
-  const { hash, lockfileHash, configHash, browserHash, optimized, chunks } =
-    JSON.parse(jsonMetadata, (key: string, value: string) => {
-      // Paths can be absolute or relative to the deps cache dir where
-      // the _metadata.json is located
-      if (key === 'file' || key === 'src') {
-        return normalizePath(path.resolve(depsCacheDir, value))
-      }
-      return value
-    })
+  const {
+    hash,
+    lockfileHash,
+    configHash,
+    browserHash,
+    optimized,
+    chunks,
+    rootBinding,
+  } = JSON.parse(jsonMetadata, (key: string, value: string) => {
+    // Paths can be absolute or relative to the deps cache dir where
+    // the _metadata.json is located
+    if (key === 'file' || key === 'src') {
+      return normalizePath(path.resolve(depsCacheDir, value))
+    }
+    return value
+  })
   if (
     !chunks ||
     Object.values(optimized).some((depInfo: any) => !depInfo.fileHash)
@@ -1021,7 +1112,24 @@ function parseDepsOptimizerMetadata(
     // outdated _metadata.json version, ignore
     return
   }
-  const metadata = {
+  // `file` entries name artifacts inside the deps cache directory. Reject
+  // metadata that resolves them outside it (e.g. a corrupted or tampered
+  // `_metadata.json` with `../../` traversal or an absolute escape), so the
+  // optimizer never reads and serves files from another root.
+  for (const record of [
+    ...Object.values(optimized ?? {}),
+    ...Object.values(chunks ?? {}),
+  ] as Array<{ file?: string }>) {
+    if (
+      typeof record.file === 'string' &&
+      !isPathInsideDirectory(depsCacheDir, record.file)
+    ) {
+      throw new Error(
+        `Optimized dependency metadata references a file outside the cache directory: ${record.file}`,
+      )
+    }
+  }
+  const metadata: DepOptimizationMetadata = {
     hash,
     lockfileHash,
     configHash,
@@ -1030,6 +1138,7 @@ function parseDepsOptimizerMetadata(
     discovered: {},
     chunks: {},
     depInfoList: [],
+    rootBinding: rootBinding as CacheOwnershipRecord | undefined,
   }
   for (const id of Object.keys(optimized)) {
     addOptimizedDepInfo(metadata, 'optimized', {
@@ -1050,6 +1159,28 @@ function parseDepsOptimizerMetadata(
 }
 
 /**
+ * Verify that every artifact referenced by cached metadata exists as a real
+ * file and that its physical path stays inside the cache directory. This is
+ * the "bad optimization cache" gate: a truncated cache, a swapped symlink or
+ * a traversal entry makes the whole metadata ineligible for reuse.
+ */
+function isCachedMetadataIntact(
+  depsCacheDir: string,
+  metadata: DepOptimizationMetadata,
+): boolean {
+  const files = [
+    ...Object.values(metadata.optimized),
+    ...Object.values(metadata.chunks),
+  ]
+  for (const depInfo of files) {
+    if (!depInfo.file || !isCachedOutputIntact(depsCacheDir, depInfo.file)) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
  * Stringify metadata for deps cache. Remove processing promises
  * and individual dep info browserHash. Once the cache is reload
  * the next time the server start we need to use the global
@@ -1059,14 +1190,22 @@ function stringifyDepsOptimizerMetadata(
   metadata: DepOptimizationMetadata,
   depsCacheDir: string,
 ) {
-  const { hash, configHash, lockfileHash, browserHash, optimized, chunks } =
-    metadata
+  const {
+    hash,
+    configHash,
+    lockfileHash,
+    browserHash,
+    optimized,
+    chunks,
+    rootBinding,
+  } = metadata
   return JSON.stringify(
     {
       hash,
       configHash,
       lockfileHash,
       browserHash,
+      rootBinding,
       optimized: Object.fromEntries(
         Object.values(optimized).map(
           ({ id, src, file, fileHash, needsInterop, isDynamicEntry }) => [

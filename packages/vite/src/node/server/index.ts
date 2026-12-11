@@ -110,6 +110,7 @@ import {
   createPluginContainer,
 } from './pluginContainer'
 import { searchForPackageRoot, searchForWorkspaceRoot } from './searchRoot'
+import { getSessionIsolation, type SessionIsolation } from './sessionIsolation'
 import type { TransformOptions, TransformResult } from './transformRequest'
 import type { WebSocketServer } from './ws'
 import { createWebSocketServer } from './ws'
@@ -489,6 +490,12 @@ export interface ViteDevServer {
    * @internal
    */
   _ssrCompatModuleRunner?: ModuleRunner
+  /**
+   * @internal
+   * Per-session physical-root binding used to fence shared caches against
+   * symlink switches, path traversal and cross-project reuse after restart.
+   */
+  _sessionIsolation?: SessionIsolation
 }
 
 export interface ResolvedServerUrls {
@@ -543,6 +550,11 @@ export async function _createServer(
   }
 
   usedConfigs.add(config)
+
+  // Bind this server session to the physical project root once. Every
+  // environment and the optimizer share this scope through the resolved
+  // config; a restart re-resolves the config and gets a fresh scope.
+  const sessionIsolation = getSessionIsolation(config)
 
   const initPublicFilesPromise = initPublicFiles(config)
 
@@ -642,6 +654,10 @@ export async function _createServer(
     ])
     server.resolvedUrls = null
     server._ssrCompatModuleRunner = undefined
+
+    // Release the session root binding. Any in-flight transform/HMR state
+    // belongs to the environments above and is discarded with this server.
+    sessionIsolation.close()
 
     // Run `closeServer` plugin hooks after the server has been torn down.
     const closeServerContext = new BasicMinimalPluginContext(
@@ -868,6 +884,7 @@ export async function _createServer(
       return closeServerPromise
     },
     _shortcutsState: options.previousShortcutsState,
+    _sessionIsolation: sessionIsolation,
   }
 
   // maintain consistency with the server instance after restarting.
